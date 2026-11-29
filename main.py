@@ -452,6 +452,116 @@ def _kink_search(centres, levels, min_slope, pre_lvl=None, post_lvl=None):
     return best, best_err / err_flat
 
 
+def _sat_model(t, onset, tau, pre_lvl, post_lvl):
+    """Saturating-exponential level at time t: flat at pre_lvl until
+    onset, then an exponential approach to post_lvl with time constant
+    tau (the gap to post_lvl shrinks by a factor e every tau days)."""
+    if t <= onset:
+        return pre_lvl
+    return post_lvl - (post_lvl - pre_lvl) * math.exp(-(t - onset) / tau)
+
+
+def _sat_sse(centres, levels, onset, tau, pre_lvl, post_lvl):
+    """Squared error of the saturating model against binned levels."""
+    return sum((y - _sat_model(x, onset, tau, pre_lvl, post_lvl)) ** 2
+               for x, y in zip(centres, levels))
+
+
+def _sat_fit(centres, levels, pre_lvl, post_lvl):
+    """Best saturating-exponential rise on binned levels.
+
+    A decelerating rise is concave in value space and even more
+    concave in log space, so neither kink family in rise_fit can track
+    it: the straight second segment either cuts across the early steep
+    part or trails the long flat tail, and the fit is rejected.  This
+    fit speaks the shape's own language instead -- flat, then an
+    exponential approach to the post level.
+
+    Onset is searched over bin boundaries and tau over a log ladder;
+    both are then refined by golden-section search, tau first (it sets
+    the mid-rise timing) and onset second (it is only identified to
+    within a bin by the coarse pass).  The score is the SSE ratio
+    against the best flat/flat split, the same yardstick _kink_search
+    uses, but the acceptance bar is stricter (0.5, not 0.75): this fit
+    is the fallback of last resort inside rise_fit, so it must win
+    clearly, not marginally.
+
+    A true step is the tau -> 0 limit of this model, so guards keep
+    steps out: tau is floored at 3 days on the ladder, the fitted
+    half-elevation crossing (onset + tau * ln 2) must lag the onset
+    by at least 2 days, and at least 3 bins must sit strictly between
+    15% and 85% of the elevation.  The bin-occupancy guard is the
+    sharp one: the bins are coarse (span / 13), so a step smeared
+    across a single transition bin still shows at most one mid bin,
+    while a genuine saturating rise occupies several.
+
+    Returns (onset, err_ratio) or (None, None)."""
+    m = len(levels)
+    if m < 6 or post_lvl <= pre_lvl:
+        return None, None
+    split, _ = seg_split(centres, levels)
+    if split is None:
+        return None, None
+    c1 = median(levels[:split])
+    c2 = median(levels[split:])
+    err_flat = (sum((x - c1) ** 2 for x in levels[:split]) +
+                sum((x - c2) ** 2 for x in levels[split:]))
+    if err_flat <= 0:
+        return None, None
+    bounds = [0.5 * (centres[k - 1] + centres[k]) for k in range(2, m - 1)]
+    if not bounds:
+        return None, None
+    taus = [3.0, 4.0, 5.0, 7.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0]
+    best = None
+    best_err = None
+    for onset in bounds:
+        for tau in taus:
+            err = _sat_sse(centres, levels, onset, tau, pre_lvl, post_lvl)
+            if best_err is None or err < best_err:
+                best_err = err
+                best = (onset, tau)
+    if best is None:
+        return None, None
+    onset, tau = best
+    # Golden-section refinement of tau around the coarse winner.
+    lo, hi = tau / 1.6, tau * 1.6
+    for _ in range(24):
+        m1 = lo + (hi - lo) * 0.382
+        m2 = lo + (hi - lo) * 0.618
+        if _sat_sse(centres, levels, onset, m1, pre_lvl, post_lvl) < \
+                _sat_sse(centres, levels, onset, m2, pre_lvl, post_lvl):
+            hi = m2
+        else:
+            lo = m1
+    tau = 0.5 * (lo + hi)
+    # Golden-section refinement of onset between its neighbouring bin
+    # boundaries (clamped to the searched range at the edges).
+    idx = bounds.index(onset)
+    o_lo = bounds[idx - 1] if idx > 0 else onset - (centres[1] - centres[0])
+    o_hi = bounds[idx + 1] if idx + 1 < len(bounds) else \
+        onset + (centres[-1] - centres[-2])
+    for _ in range(24):
+        m1 = o_lo + (o_hi - o_lo) * 0.382
+        m2 = o_lo + (o_hi - o_lo) * 0.618
+        if _sat_sse(centres, levels, m1, tau, pre_lvl, post_lvl) < \
+                _sat_sse(centres, levels, m2, tau, pre_lvl, post_lvl):
+            o_hi = m2
+        else:
+            o_lo = m1
+    onset = 0.5 * (o_lo + o_hi)
+    best_err = _sat_sse(centres, levels, onset, tau, pre_lvl, post_lvl)
+    if best_err / err_flat > 0.5:
+        return None, None
+    if tau * math.log(2.0) < 2.0:
+        return None, None
+    elev = post_lvl - pre_lvl
+    mid = sum(1 for y in levels
+              if pre_lvl + 0.15 * elev < y < pre_lvl + 0.85 * elev)
+    if mid < 3:
+        return None, None
+    return onset, best_err / err_flat
+
+
 def rise_fit(ct, cy, pre, post, thresh):
     """Onset of a sustained rise, or None when the change is not a rise.
 
@@ -476,7 +586,14 @@ def rise_fit(ct, cy, pre, post, thresh):
         centres, lin_levels, 0.002 * max(median(lin_levels), 1e-9),
         pre_lvl=math.exp(pre), post_lvl=math.exp(post))
     if log_kink is None and lin_kink is None:
-        return None
+        # Neither kink family fits: a strongly decelerating rise is
+        # concave in both spaces, so no straight second segment tracks
+        # it.  Try the saturating-exponential shape before giving up.
+        sat_kink, _sat_err = _sat_fit(centres, lin_levels,
+                                      math.exp(pre), math.exp(post))
+        if sat_kink is None:
+            return None
+        return _verify_rise_onset(ct, cy, pre, post, sat_kink)
     if log_kink is None:
         chosen = lin_kink
     elif lin_kink is None:
