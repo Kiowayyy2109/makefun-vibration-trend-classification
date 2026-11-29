@@ -495,22 +495,22 @@ def _sat_fit(centres, levels, pre_lvl, post_lvl):
     across a single transition bin still shows at most one mid bin,
     while a genuine saturating rise occupies several.
 
-    Returns (onset, err_ratio) or (None, None)."""
+    Returns (onset, err_ratio, tau) or (None, None, None)."""
     m = len(levels)
     if m < 6 or post_lvl <= pre_lvl:
-        return None, None
+        return None, None, None
     split, _ = seg_split(centres, levels)
     if split is None:
-        return None, None
+        return None, None, None
     c1 = median(levels[:split])
     c2 = median(levels[split:])
     err_flat = (sum((x - c1) ** 2 for x in levels[:split]) +
                 sum((x - c2) ** 2 for x in levels[split:]))
     if err_flat <= 0:
-        return None, None
+        return None, None, None
     bounds = [0.5 * (centres[k - 1] + centres[k]) for k in range(2, m - 1)]
     if not bounds:
-        return None, None
+        return None, None, None
     taus = [3.0, 4.0, 5.0, 7.0, 10.0, 14.0, 20.0, 28.0, 40.0, 56.0]
     best = None
     best_err = None
@@ -521,7 +521,7 @@ def _sat_fit(centres, levels, pre_lvl, post_lvl):
                 best_err = err
                 best = (onset, tau)
     if best is None:
-        return None, None
+        return None, None, None
     onset, tau = best
     # Golden-section refinement of tau around the coarse winner.
     lo, hi = tau / 1.6, tau * 1.6
@@ -551,15 +551,49 @@ def _sat_fit(centres, levels, pre_lvl, post_lvl):
     onset = 0.5 * (o_lo + o_hi)
     best_err = _sat_sse(centres, levels, onset, tau, pre_lvl, post_lvl)
     if best_err / err_flat > 0.5:
-        return None, None
+        return None, None, None
     if tau * math.log(2.0) < 2.0:
-        return None, None
+        return None, None, None
     elev = post_lvl - pre_lvl
     mid = sum(1 for y in levels
               if pre_lvl + 0.15 * elev < y < pre_lvl + 0.85 * elev)
     if mid < 3:
-        return None, None
-    return onset, best_err / err_flat
+        return None, None, None
+    return onset, best_err / err_flat, tau
+
+
+def _sat_refine_onset_raw(ct, cy, onset, tau, pre, post):
+    """Refine a saturating-fit onset against the raw readings.
+
+    The binned fit locates the onset only to within a bin, and a bin
+    is span / 13 wide -- up to a week on a long series -- while the
+    onset is scored against the raw series.  Holding tau and both
+    levels fixed, candidate onsets on a quarter-day grid around the
+    binned onset are scored by the saturating model's squared error
+    against the raw readings within +/- 12 days of the onset: outside
+    that window the model sits at one of the two flat levels, so those
+    readings carry no information about where the rise starts.  The
+    levels arrive in log space (rise_fit's convention); the model is
+    evaluated in linear space, matching _sat_fit.  Returns the
+    best-scoring onset, or the input onset when the window holds too
+    few readings to judge."""
+    pre_lvl = math.exp(pre)
+    post_lvl = math.exp(post)
+    window = [(t, math.exp(y)) for t, y in zip(ct, cy)
+              if abs(t - onset) <= 12.0]
+    if len(window) < 8:
+        return onset
+    best_onset = onset
+    best_err = None
+    cand = onset - 4.0
+    while cand <= onset + 4.0:
+        err = sum((y - _sat_model(t, cand, tau, pre_lvl, post_lvl)) ** 2
+                  for t, y in window)
+        if best_err is None or err < best_err:
+            best_err = err
+            best_onset = cand
+        cand += 0.25
+    return best_onset
 
 
 def rise_fit(ct, cy, pre, post, thresh):
@@ -589,10 +623,12 @@ def rise_fit(ct, cy, pre, post, thresh):
         # Neither kink family fits: a strongly decelerating rise is
         # concave in both spaces, so no straight second segment tracks
         # it.  Try the saturating-exponential shape before giving up.
-        sat_kink, _sat_err = _sat_fit(centres, lin_levels,
-                                      math.exp(pre), math.exp(post))
+        sat_kink, _sat_err, sat_tau = _sat_fit(
+            centres, lin_levels, math.exp(pre), math.exp(post))
         if sat_kink is None:
             return None
+        sat_kink = _sat_refine_onset_raw(ct, cy, sat_kink, sat_tau,
+                                         pre, post)
         return _verify_rise_onset(ct, cy, pre, post, sat_kink)
     if log_kink is None:
         chosen = lin_kink
